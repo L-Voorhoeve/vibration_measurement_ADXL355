@@ -45,6 +45,29 @@ class MedianOnly:
         return ordered[len(ordered) // 2]
 
 
+class FakeSerial:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.writes = []
+        self.input_reset = False
+        self.flushed = False
+
+    def reset_input_buffer(self):
+        self.input_reset = True
+
+    def write(self, data):
+        self.writes.append(data)
+        return len(data)
+
+    def flush(self):
+        self.flushed = True
+
+    def read(self, size):
+        if self.chunks:
+            return self.chunks.pop(0)
+        return b""
+
+
 class ProtocolTests(unittest.TestCase):
     def test_signed_20_bit_decoding_and_markers(self):
         values = [[0, 1, -1], [0x7FFFF, -0x80000, 123456]]
@@ -100,6 +123,7 @@ class ProtocolTests(unittest.TestCase):
                 first_sequence=index * protocol.SAMPLES_PER_BLOCK,
                 start_us=4000 + index * 4000,
                 end_us=4100 + index * 4000,
+                flags=protocol.FLAG_CONTROLLED_START if index == 0 else 0,
             ))
             block["received_at"] = index * 0.004
             blocks.append(block)
@@ -111,6 +135,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(metrics["pico_sample_sequence_gaps"], 0)
         self.assertEqual(period, 250.0)
         self.assertEqual(metrics["estimated_rate_from_clean_block_intervals_hz"], 4000.0)
+        self.assertTrue(metrics["controlled_start_marker_seen"])
+        self.assertEqual(metrics["controlled_start_block_index"], 0)
+        self.assertEqual(metrics["fifo_overflow_event_blocks"], 0)
+        self.assertIsNone(metrics["first_fifo_overflow_event_index"])
+        self.assertFalse(metrics["pre_start_overflow_reported"])
 
     def test_sequence_gaps_are_separate_from_fifo_overflow(self):
         first = protocol.parse_packet(make_packet(
@@ -126,8 +155,48 @@ class ProtocolTests(unittest.TestCase):
         )
         self.assertEqual(metrics["block_sequence_gaps"], 1)
         self.assertEqual(metrics["pico_sample_sequence_gaps"], 16)
-        self.assertEqual(metrics["fifo_overflow_blocks"], 1)
+        self.assertEqual(metrics["fifo_overflow_event_blocks"], 1)
+        self.assertEqual(metrics["first_fifo_overflow_event_index"], 1)
+        self.assertEqual(metrics["first_fifo_overflow_event_block_sequence"], 2)
+        self.assertEqual(metrics["first_fifo_overflow_event_start_us"], 12000)
         self.assertTrue(metrics["fifo_overflow_seen"])
+
+    def test_startup_and_in_run_overflow_are_separate(self):
+        blocks = []
+        for index, flags in enumerate((0x60, 0x00, 0x0C)):
+            block = protocol.parse_packet(make_packet(
+                block_sequence=index,
+                first_sequence=index * protocol.SAMPLES_PER_BLOCK,
+                start_us=4000 + index * 4000,
+                flags=flags,
+            ))
+            block["received_at"] = index * 0.004
+            blocks.append(block)
+        metrics, _, _ = protocol.calculate_metrics(
+            blocks, protocol.PacketBuffer(), 4000.0, MedianOnly
+        )
+        self.assertTrue(metrics["controlled_start_marker_seen"])
+        self.assertEqual(metrics["controlled_start_block_index"], 0)
+        self.assertTrue(metrics["pre_start_overflow_reported"])
+        self.assertEqual(metrics["fifo_overflow_event_blocks"], 1)
+        self.assertEqual(metrics["first_fifo_overflow_event_index"], 2)
+        self.assertEqual(metrics["first_fifo_overflow_event_block_sequence"], 2)
+        self.assertEqual(metrics["first_fifo_overflow_event_start_us"], 12000)
+        self.assertTrue(metrics["fifo_overflow_seen"])
+
+    def test_receiver_sends_controlled_start(self):
+        packet = make_packet(flags=protocol.FLAG_CONTROLLED_START)
+        ser = FakeSerial([packet[:7], packet[7:]])
+        blocks, _, timed_out, interrupted = protocol.receive_blocks(
+            ser, 0.01, 0.2
+        )
+        self.assertEqual(ser.writes, [protocol.START_COMMAND])
+        self.assertTrue(ser.input_reset)
+        self.assertTrue(ser.flushed)
+        self.assertEqual(len(blocks), 1)
+        self.assertTrue(blocks[0]["flags"] & protocol.FLAG_CONTROLLED_START)
+        self.assertFalse(timed_out)
+        self.assertFalse(interrupted)
 
     def test_crc_covers_header_and_payload(self):
         packet = bytearray(make_packet())

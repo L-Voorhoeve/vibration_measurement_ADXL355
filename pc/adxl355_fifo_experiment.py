@@ -16,9 +16,12 @@ SCALE = 256000.0
 
 FLAG_DATA_RDY = 0x01
 FLAG_FIFO_FULL = 0x02
-FLAG_FIFO_OVR = 0x04
+FLAG_OVERFLOW_EVENT = 0x04
 FLAG_OVERFLOW_SEEN = 0x08
 FLAG_SHORT_WRITE = 0x10
+FLAG_CONTROLLED_START = 0x20
+FLAG_PRE_START_OVERFLOW = 0x40
+START_COMMAND = b"S"
 
 
 def parse_packet(packet):
@@ -118,6 +121,12 @@ class PacketBuffer:
 
 
 def receive_blocks(ser, seconds, timeout=5.0):
+    ser.reset_input_buffer()
+    written = ser.write(START_COMMAND)
+    if written != len(START_COMMAND):
+        raise RuntimeError("Could not send the controlled-start command to the Pico")
+    ser.flush()
+
     stream = PacketBuffer()
     blocks = []
     started = None
@@ -139,8 +148,9 @@ def receive_blocks(ser, seconds, timeout=5.0):
             if now - last_data >= timeout:
                 if started is None:
                     raise RuntimeError(
-                        "Timed out waiting for FIFO packets; check INT1 wiring, "
-                        "sensor configuration, and that the Pico is running main.py"
+                        "Timed out waiting for FIFO packets after the start command; "
+                        "check that the updated Pico main.py is running, INT1 is "
+                        "connected, and the sensor is configured"
                     )
                 timed_out = True
                 break
@@ -179,7 +189,7 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
     nominal_block_period_us = nominal_sample_period_us * SAMPLES_PER_BLOCK
     period_candidates = []
     long_block_intervals = 0
-    estimated_missing_block_periods = 0
+    long_interval_block_period_estimate = 0
 
     for previous, current in zip(blocks, blocks[1:]):
         block_delta = (current["block_sequence"] - previous["block_sequence"]) & 0xFFFF
@@ -190,13 +200,13 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         if block_delta == 1 and sample_delta == SAMPLES_PER_BLOCK:
             if time_delta > nominal_block_period_us * 1.5:
                 long_block_intervals += 1
-                estimated_missing_block_periods += max(
+                long_interval_block_period_estimate += max(
                     0, int(round(time_delta / nominal_block_period_us)) - 1
                 )
             if (
                 previous["valid"]
                 and current["valid"]
-                and not ((previous["flags"] | current["flags"]) & FLAG_FIFO_OVR)
+                and not ((previous["flags"] | current["flags"]) & FLAG_OVERFLOW_EVENT)
             ):
                 candidate_rate = sample_delta * 1000000.0 / time_delta
                 if nominal_rate * 0.5 <= candidate_rate <= nominal_rate * 2.0:
@@ -216,6 +226,19 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         if elapsed > 0:
             pc_observed_rate = (len(blocks) - 1) * SAMPLES_PER_BLOCK / elapsed
 
+    start_indices = [
+        index for index, block in enumerate(blocks)
+        if block["flags"] & FLAG_CONTROLLED_START
+    ]
+    overflow_event_indices = [
+        index for index, block in enumerate(blocks)
+        if block["flags"] & FLAG_OVERFLOW_EVENT
+    ]
+    start_block = blocks[start_indices[0]] if start_indices else None
+    first_overflow_block = (
+        blocks[overflow_event_indices[0]] if overflow_event_indices else None
+    )
+
     metrics = {
         "blocks_received": len(blocks),
         "valid_blocks": len(valid_blocks),
@@ -227,10 +250,36 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         "pico_sample_sequence_gaps": int(sample_sequence_gaps),
         "out_of_order_indicators": int(out_of_order_blocks),
         "long_block_intervals": int(long_block_intervals),
-        "estimated_missing_block_periods_from_timing": int(estimated_missing_block_periods),
-        "fifo_overflow_blocks": sum(bool(block["flags"] & FLAG_FIFO_OVR) for block in blocks),
+        "long_interval_block_period_estimate": int(long_interval_block_period_estimate),
+        "controlled_start_markers": len(start_indices),
+        "controlled_start_marker_seen": bool(start_indices),
+        "controlled_start_block_index": start_indices[0] if start_indices else None,
+        "controlled_start_block_sequence": (
+            start_block["block_sequence"] if start_block is not None else None
+        ),
+        "controlled_start_start_us": (
+            start_block["start_us"] if start_block is not None else None
+        ),
+        "controlled_start_flags": (
+            start_block["flags"] if start_block is not None else None
+        ),
+        "pre_start_overflow_reported": any(
+            block["flags"] & FLAG_PRE_START_OVERFLOW for block in blocks
+        ),
+        "fifo_overflow_event_blocks": len(overflow_event_indices),
+        "first_fifo_overflow_event_index": (
+            overflow_event_indices[0] if overflow_event_indices else None
+        ),
+        "first_fifo_overflow_event_block_sequence": (
+            first_overflow_block["block_sequence"]
+            if first_overflow_block is not None else None
+        ),
+        "first_fifo_overflow_event_start_us": (
+            first_overflow_block["start_us"]
+            if first_overflow_block is not None else None
+        ),
         "fifo_overflow_seen": any(
-            block["flags"] & (FLAG_FIFO_OVR | FLAG_OVERFLOW_SEEN) for block in blocks
+            block["flags"] & (FLAG_OVERFLOW_EVENT | FLAG_OVERFLOW_SEEN) for block in blocks
         ),
         "marker_error_blocks": sum(not block["marker_ok"] for block in blocks),
         "empty_fifo_error_blocks": sum(not block["empty_ok"] for block in blocks),
@@ -278,6 +327,15 @@ def make_arrays(blocks, valid_blocks, period_us, np):
         "block_start_us": np.asarray([block["start_us"] for block in blocks], dtype=np.uint32),
         "block_end_us": np.asarray([block["end_us"] for block in blocks], dtype=np.uint32),
         "block_flags": np.asarray([block["flags"] for block in blocks], dtype=np.uint8),
+        "block_overflow_event": np.asarray(
+            [bool(block["flags"] & FLAG_OVERFLOW_EVENT) for block in blocks], dtype=bool
+        ),
+        "block_controlled_start": np.asarray(
+            [bool(block["flags"] & FLAG_CONTROLLED_START) for block in blocks], dtype=bool
+        ),
+        "block_pre_start_overflow": np.asarray(
+            [bool(block["flags"] & FLAG_PRE_START_OVERFLOW) for block in blocks], dtype=bool
+        ),
         "block_valid": np.asarray([block["valid"] for block in blocks], dtype=bool),
         "block_marker_ok": np.asarray([block["marker_ok"] for block in blocks], dtype=bool),
         "block_empty_ok": np.asarray([block["empty_ok"] for block in blocks], dtype=bool),
@@ -303,8 +361,9 @@ def main():
     import numpy as np
     import serial
 
-    ser = serial.Serial(args.port, baudrate=115200, timeout=0.05)
-    ser.reset_input_buffer()
+    ser = serial.Serial(
+        args.port, baudrate=115200, timeout=0.05, write_timeout=5.0
+    )
     try:
         blocks, stream, timed_out, interrupted = receive_blocks(
             ser, args.seconds, args.timeout
@@ -388,13 +447,34 @@ def main():
     )
     print(
         f"Long block intervals: {metrics['long_block_intervals']}; "
-        "estimated missing block periods from timing: "
-        f"{metrics['estimated_missing_block_periods_from_timing']}"
+        "block-period estimate (not proven loss): "
+        f"{metrics['long_interval_block_period_estimate']}"
     )
-    print(
-        f"FIFO overflow blocks: {metrics['fifo_overflow_blocks']}; "
-        f"sticky overflow seen: {metrics['fifo_overflow_seen']}"
-    )
+    if metrics["controlled_start_marker_seen"]:
+        print(
+            "Controlled-start block: index "
+            f"{metrics['controlled_start_block_index']}; sequence "
+            f"{metrics['controlled_start_block_sequence']}; Pico timestamp "
+            f"{metrics['controlled_start_start_us']} us; "
+            f"flags 0x{metrics['controlled_start_flags']:02x}"
+        )
+    else:
+        print(
+            "WARNING: controlled-start marker not seen; "
+            "ensure both updated files are installed"
+        )
+    print(f"Pre-start overflow reported: {metrics['pre_start_overflow_reported']}")
+    if metrics["first_fifo_overflow_event_index"] is None:
+        print("FIFO overflow-event blocks in received data: 0")
+    else:
+        print(
+            "FIFO overflow-event blocks in received data: "
+            f"{metrics['fifo_overflow_event_blocks']}; first at block index "
+            f"{metrics['first_fifo_overflow_event_index']}, sequence "
+            f"{metrics['first_fifo_overflow_event_block_sequence']}, "
+            f"Pico timestamp {metrics['first_fifo_overflow_event_start_us']} us"
+        )
+    print(f"Sticky overflow seen in received data: {metrics['fifo_overflow_seen']}")
     print(
         f"Marker-error blocks: {metrics['marker_error_blocks']}; "
         f"empty-FIFO-error blocks: {metrics['empty_fifo_error_blocks']}; "
