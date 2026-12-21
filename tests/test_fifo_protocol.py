@@ -1,0 +1,140 @@
+import binascii
+import importlib.util
+import struct
+import unittest
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).parents[1] / "pc" / "adxl355_fifo_experiment.py"
+SPEC = importlib.util.spec_from_file_location("adxl355_fifo_experiment", MODULE_PATH)
+protocol = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(protocol)
+
+
+def encode_location(value, x_marker=False, empty=False):
+    word = (value & 0xFFFFF) << 4
+    if x_marker:
+        word |= 0x01
+    if empty:
+        word |= 0x02
+    return bytes(((word >> 16) & 0xFF, (word >> 8) & 0xFF, word & 0xFF))
+
+
+def make_packet(block_sequence=0, first_sequence=0, start_us=4000, end_us=4100, flags=0, values=None):
+    if values is None:
+        values = [[sample, -sample, sample * 2] for sample in range(protocol.SAMPLES_PER_BLOCK)]
+    payload = bytearray()
+    for sample in values:
+        for axis, value in enumerate(sample):
+            payload.extend(encode_location(value, x_marker=axis == 0))
+    packet = bytearray(protocol.PACKET_SIZE)
+    packet[:4] = protocol.SYNC
+    struct.pack_into(
+        "<HBBIII", packet, 4, block_sequence, protocol.SAMPLES_PER_BLOCK,
+        flags, first_sequence, start_us, end_us
+    )
+    packet[protocol.PAYLOAD_OFFSET:protocol.CRC_OFFSET] = payload
+    crc = binascii.crc32(packet[4:protocol.CRC_OFFSET]) & 0xFFFFFFFF
+    struct.pack_into("<I", packet, protocol.CRC_OFFSET, crc)
+    return bytes(packet)
+
+
+class MedianOnly:
+    @staticmethod
+    def median(values):
+        ordered = sorted(values)
+        return ordered[len(ordered) // 2]
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_signed_20_bit_decoding_and_markers(self):
+        values = [[0, 1, -1], [0x7FFFF, -0x80000, 123456]]
+        values.extend([[0, 0, 0]] * (protocol.SAMPLES_PER_BLOCK - len(values)))
+        packet = make_packet(values=values)
+        parsed = protocol.parse_packet(packet)
+        self.assertTrue(parsed["valid"])
+        self.assertEqual(parsed["values"][:2], values[:2])
+
+    def test_marker_error_is_rejected(self):
+        packet = bytearray(make_packet())
+        packet[protocol.PAYLOAD_OFFSET + 5] |= 0x01
+        crc = binascii.crc32(packet[4:protocol.CRC_OFFSET]) & 0xFFFFFFFF
+        struct.pack_into("<I", packet, protocol.CRC_OFFSET, crc)
+        parsed = protocol.parse_packet(bytes(packet))
+        self.assertFalse(parsed["marker_ok"])
+        self.assertFalse(parsed["valid"])
+
+    def test_empty_fifo_error_is_rejected(self):
+        packet = bytearray(make_packet())
+        packet[protocol.PAYLOAD_OFFSET + 2] |= 0x02
+        crc = binascii.crc32(packet[4:protocol.CRC_OFFSET]) & 0xFFFFFFFF
+        struct.pack_into("<I", packet, protocol.CRC_OFFSET, crc)
+        parsed = protocol.parse_packet(bytes(packet))
+        self.assertFalse(parsed["empty_ok"])
+        self.assertFalse(parsed["valid"])
+
+    def test_fragmented_reads_and_noise(self):
+        first = make_packet(block_sequence=4, first_sequence=64)
+        second = make_packet(block_sequence=5, first_sequence=80, start_us=8000)
+        stream = protocol.PacketBuffer()
+        parsed = []
+        for byte in b"noise" + first + second:
+            parsed.extend(stream.feed(bytes((byte,))))
+        self.assertEqual([block["block_sequence"] for block in parsed], [4, 5])
+        self.assertEqual(stream.bad_packets, 0)
+        self.assertGreater(stream.resync_bytes, 0)
+
+    def test_bad_crc_resynchronizes_to_next_packet(self):
+        damaged = bytearray(make_packet(block_sequence=1))
+        damaged[protocol.PAYLOAD_OFFSET] ^= 0xFF
+        good = make_packet(block_sequence=2, first_sequence=16)
+        stream = protocol.PacketBuffer()
+        parsed = stream.feed(bytes(damaged) + good)
+        self.assertEqual([block["block_sequence"] for block in parsed], [2])
+        self.assertEqual(stream.bad_packets, 1)
+
+    def test_clean_block_metrics(self):
+        blocks = []
+        for index in range(3):
+            block = protocol.parse_packet(make_packet(
+                block_sequence=index,
+                first_sequence=index * protocol.SAMPLES_PER_BLOCK,
+                start_us=4000 + index * 4000,
+                end_us=4100 + index * 4000,
+            ))
+            block["received_at"] = index * 0.004
+            blocks.append(block)
+        metrics, valid, period = protocol.calculate_metrics(
+            blocks, protocol.PacketBuffer(), 4000.0, MedianOnly
+        )
+        self.assertEqual(len(valid), 3)
+        self.assertEqual(metrics["block_sequence_gaps"], 0)
+        self.assertEqual(metrics["pico_sample_sequence_gaps"], 0)
+        self.assertEqual(period, 250.0)
+        self.assertEqual(metrics["estimated_rate_from_clean_block_intervals_hz"], 4000.0)
+
+    def test_sequence_gaps_are_separate_from_fifo_overflow(self):
+        first = protocol.parse_packet(make_packet(
+            block_sequence=0, first_sequence=0, start_us=4000
+        ))
+        second = protocol.parse_packet(make_packet(
+            block_sequence=2, first_sequence=32, start_us=12000, flags=0x0C
+        ))
+        first["received_at"] = 0.0
+        second["received_at"] = 0.004
+        metrics, _, _ = protocol.calculate_metrics(
+            [first, second], protocol.PacketBuffer(), 4000.0, MedianOnly
+        )
+        self.assertEqual(metrics["block_sequence_gaps"], 1)
+        self.assertEqual(metrics["pico_sample_sequence_gaps"], 16)
+        self.assertEqual(metrics["fifo_overflow_blocks"], 1)
+        self.assertTrue(metrics["fifo_overflow_seen"])
+
+    def test_crc_covers_header_and_payload(self):
+        packet = bytearray(make_packet())
+        packet[8] ^= 0x01
+        with self.assertRaises(ValueError):
+            protocol.parse_packet(bytes(packet))
+
+
+if __name__ == "__main__":
+    unittest.main()
