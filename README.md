@@ -52,16 +52,11 @@ The firmware settings are `ODR_CODE = 0` (nominal 4 kHz), `RANGE_CODE = 1` (±2 
 
 Immediately before measurement, the controlled-start routine captures and clears the latched status, resets the block/sample sequences and run-overflow state, and marks the first transmitted block. Overflow status detected during any later FIFO poll is latched until a complete packet reports it; a short poll therefore cannot silently discard an overflow event.
 
-### Managed-GC experiment
+### Automatic GC and level-polled INT1
 
-At controlled start, the Pico performs a collection and then disables automatic GC; automatic GC remains enabled while it waits for the PC start command. After each transmitted block's FIFO/STATUS read, `manage_gc()` checks free memory. The defaults in `pico/main.py` are:
+The firmware explicitly enables automatic GC before the controlled-start wait and performs no `gc.mem_free()` queries in the acquisition loop. The previous managed-GC thresholds, cooldown, and heap guard have been removed.
 
-- `GC_COLLECT_THRESHOLD = 16_384`: collect below this many free bytes once `GC_COLLECT_COOLDOWN_MS = 100` has elapsed.
-- `GC_MINIMUM_FREE = 4_096`: collect immediately below this level and raise `RuntimeError("GC heap guard triggered")` if a collection cannot restore it.
-
-Manual collection occurs after the FIFO burst has popped 48 locations. Its duration is included in the existing pack/CRC measurement, not in the FIFO-burst or STATUS-read measurements. Compare FIFO/STATUS maxima and overflow events rather than treating a large pack/CRC maximum alone as a failure.
-
-These thresholds are starting points, not measured optima for every MicroPython build. Check `gc.mem_free()` and adjust them if collections occur on every cooldown or the heap guard stops the run. Replug the Pico after each experiment to leave managed-GC mode. Manual pauses are intentional and do not guarantee gapless acquisition. No packet-format or PC-receiver change is required.
+The main loop polls the INT1 pin level directly and does not register a soft GPIO interrupt or use an interrupt-event flag. INT1 remains asserted while its mapped FIFO-watermark or overflow condition is active, allowing the loop to service the FIFO without a separate interrupt handler. This removes the redundant soft-IRQ path while preserving the packet format and PC receiver. Scheduling stalls remain possible, and gapless acquisition is not guaranteed.
 
 ### Packet and saved data
 
