@@ -10,7 +10,7 @@ SYNC = b"\xA5\x5A\xC3\x3C"
 SAMPLES_PER_BLOCK = 16
 LOCATIONS_PER_BLOCK = SAMPLES_PER_BLOCK * 3
 FIFO_CAPACITY = 96
-PAYLOAD_OFFSET = 24
+PAYLOAD_OFFSET = 32
 PAYLOAD_SIZE = SAMPLES_PER_BLOCK * 9
 CRC_OFFSET = PAYLOAD_OFFSET + PAYLOAD_SIZE
 PACKET_SIZE = CRC_OFFSET + 4
@@ -23,6 +23,7 @@ FLAG_OVERFLOW_SEEN = 0x08
 FLAG_SHORT_WRITE = 0x10
 FLAG_CONTROLLED_START = 0x20
 FLAG_PRE_START_OVERFLOW = 0x40
+FLAG_WRITE_TIMING_VALID = 0x80
 START_COMMAND = b"S"
 
 
@@ -32,6 +33,39 @@ def fifo_read_duration(block):
 
 def status_read_duration(block):
     return (block["end_us"] - block["fifo_end_us"]) & 0xFFFFFFFF
+
+
+def write_timing_for_block(blocks, index):
+    if index + 1 >= len(blocks):
+        return None
+    block = blocks[index]
+    following = blocks[index + 1]
+    if not following["flags"] & FLAG_WRITE_TIMING_VALID:
+        return None
+    if following["block_sequence"] != ((block["block_sequence"] + 1) & 0xFFFF):
+        return None
+    return {
+        "write_start_us": following["prev_write_start_us"],
+        "write_end_us": following["prev_write_end_us"],
+        "pack_crc_us": (
+            following["prev_write_start_us"] - block["end_us"]
+        ) & 0xFFFFFFFF,
+        "usb_write_us": (
+            following["prev_write_end_us"] - following["prev_write_start_us"]
+        ) & 0xFFFFFFFF,
+        "post_write_us": (
+            following["start_us"] - following["prev_write_end_us"]
+        ) & 0xFFFFFFFF,
+    }
+
+
+def max_timing_index(write_timings, key):
+    indices = [
+        index for index, timing in enumerate(write_timings) if timing is not None
+    ]
+    if not indices:
+        return None
+    return max(indices, key=lambda index: write_timings[index][key])
 
 
 def parse_packet(packet):
@@ -47,9 +81,14 @@ def parse_packet(packet):
     block_sequence = struct.unpack_from("<H", packet, 4)[0]
     fifo_entries = packet[6]
     flags = packet[7]
-    first_sequence, start_us, fifo_end_us, end_us = struct.unpack_from(
-        "<IIII", packet, 8
-    )
+    (
+        first_sequence,
+        start_us,
+        fifo_end_us,
+        end_us,
+        prev_write_start_us,
+        prev_write_end_us,
+    ) = struct.unpack_from("<IIIIII", packet, 8)
     if not LOCATIONS_PER_BLOCK <= fifo_entries <= FIFO_CAPACITY:
         raise ValueError("invalid pre-burst FIFO entry count")
 
@@ -81,6 +120,8 @@ def parse_packet(packet):
         "start_us": start_us,
         "fifo_end_us": fifo_end_us,
         "end_us": end_us,
+        "prev_write_start_us": prev_write_start_us,
+        "prev_write_end_us": prev_write_end_us,
         "flags": flags,
         "raw": raw,
         "values": values,
@@ -243,6 +284,21 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
     fifo_read_durations = [fifo_read_duration(block) for block in blocks]
     status_read_durations = [status_read_duration(block) for block in blocks]
     fifo_entry_counts = [block["fifo_entries"] for block in blocks]
+    write_timings = [
+        write_timing_for_block(blocks, index) for index in range(len(blocks))
+    ]
+    pack_crc_durations = [
+        timing["pack_crc_us"] for timing in write_timings if timing is not None
+    ]
+    usb_write_durations = [
+        timing["usb_write_us"] for timing in write_timings if timing is not None
+    ]
+    post_write_durations = [
+        timing["post_write_us"] for timing in write_timings if timing is not None
+    ]
+    max_pack_crc_index = max_timing_index(write_timings, "pack_crc_us")
+    max_usb_write_index = max_timing_index(write_timings, "usb_write_us")
+    max_post_write_index = max_timing_index(write_timings, "post_write_us")
 
     start_indices = [
         index for index, block in enumerate(blocks)
@@ -280,6 +336,31 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         "max_fifo_entries": max(fifo_entry_counts, default=0),
         "mean_fifo_entries": (
             sum(fifo_entry_counts) / len(fifo_entry_counts) if fifo_entry_counts else 0.0
+        ),
+        "write_timing_blocks": len(usb_write_durations),
+        "median_pack_crc_us": (
+            float(np.median(pack_crc_durations)) if pack_crc_durations else 0.0
+        ),
+        "max_pack_crc_us": max(pack_crc_durations, default=0),
+        "max_pack_crc_block_sequence": (
+            blocks[max_pack_crc_index]["block_sequence"]
+            if max_pack_crc_index is not None else None
+        ),
+        "median_usb_write_us": (
+            float(np.median(usb_write_durations)) if usb_write_durations else 0.0
+        ),
+        "max_usb_write_us": max(usb_write_durations, default=0),
+        "max_usb_write_block_sequence": (
+            blocks[max_usb_write_index]["block_sequence"]
+            if max_usb_write_index is not None else None
+        ),
+        "median_post_write_us": (
+            float(np.median(post_write_durations)) if post_write_durations else 0.0
+        ),
+        "max_post_write_us": max(post_write_durations, default=0),
+        "max_post_write_block_sequence": (
+            blocks[max_post_write_index]["block_sequence"]
+            if max_post_write_index is not None else None
         ),
         "controlled_start_markers": len(start_indices),
         "controlled_start_marker_seen": bool(start_indices),
@@ -359,6 +440,10 @@ def make_arrays(blocks, valid_blocks, period_us, np):
     else:
         raw_payloads = np.empty((0, PAYLOAD_SIZE), dtype=np.uint8)
 
+    write_timings = [
+        write_timing_for_block(blocks, index) for index in range(len(blocks))
+    ]
+
     arrays = {
         "time_us": time_us,
         "time_s": time_s,
@@ -375,6 +460,29 @@ def make_arrays(blocks, valid_blocks, period_us, np):
         ),
         "block_status_read_us": np.asarray(
             [status_read_duration(block) for block in blocks], dtype=np.uint32
+        ),
+        "block_write_timing_valid": np.asarray(
+            [timing is not None for timing in write_timings], dtype=bool
+        ),
+        "block_write_start_us": np.asarray(
+            [timing["write_start_us"] if timing is not None else 0 for timing in write_timings],
+            dtype=np.uint32,
+        ),
+        "block_write_end_us": np.asarray(
+            [timing["write_end_us"] if timing is not None else 0 for timing in write_timings],
+            dtype=np.uint32,
+        ),
+        "block_pack_crc_us": np.asarray(
+            [timing["pack_crc_us"] if timing is not None else 0 for timing in write_timings],
+            dtype=np.uint32,
+        ),
+        "block_usb_write_us": np.asarray(
+            [timing["usb_write_us"] if timing is not None else 0 for timing in write_timings],
+            dtype=np.uint32,
+        ),
+        "block_post_write_us": np.asarray(
+            [timing["post_write_us"] if timing is not None else 0 for timing in write_timings],
+            dtype=np.uint32,
         ),
         "block_flags": np.asarray([block["flags"] for block in blocks], dtype=np.uint8),
         "block_overflow_event": np.asarray(
@@ -505,6 +613,19 @@ def main():
         f"max {metrics['max_fifo_read_us']}; STATUS read us: median "
         f"{metrics['median_status_read_us']:.1f}, max {metrics['max_status_read_us']}; "
         f"max pre-read entries {metrics['max_fifo_entries']}"
+    )
+    print(
+        f"Pack/CRC us: median {metrics['median_pack_crc_us']:.1f}, "
+        f"max {metrics['max_pack_crc_us']}; USB write us: median "
+        f"{metrics['median_usb_write_us']:.1f}, max {metrics['max_usb_write_us']}; "
+        f"post-write us: median {metrics['median_post_write_us']:.1f}, "
+        f"max {metrics['max_post_write_us']}"
+    )
+    print(
+        f"Write timing blocks: {metrics['write_timing_blocks']}; "
+        f"max pack/CRC block {metrics['max_pack_crc_block_sequence']}; "
+        f"max USB write block {metrics['max_usb_write_block_sequence']}; "
+        f"max post-write block {metrics['max_post_write_block_sequence']}"
     )
     if metrics["controlled_start_marker_seen"]:
         print(

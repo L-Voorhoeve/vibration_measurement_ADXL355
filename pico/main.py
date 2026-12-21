@@ -10,7 +10,7 @@ RANGE_CODE = 1
 FIFO_WATERMARK = 48
 SAMPLES_PER_BLOCK = 16
 LOCATIONS_PER_BLOCK = SAMPLES_PER_BLOCK * 3
-PAYLOAD_OFFSET = 24
+PAYLOAD_OFFSET = 32
 PAYLOAD_SIZE = SAMPLES_PER_BLOCK * 9
 CRC_OFFSET = PAYLOAD_OFFSET + PAYLOAD_SIZE
 PACKET_SIZE = CRC_OFFSET + 4
@@ -34,6 +34,7 @@ FLAG_OVERFLOW_SEEN = 0x08
 FLAG_SHORT_WRITE = 0x10
 FLAG_CONTROLLED_START = 0x20
 FLAG_PRE_START_OVERFLOW = 0x40
+FLAG_WRITE_TIMING_VALID = 0x80
 START_COMMAND = "S"
 START_COMMAND_BYTES = b"S"
 
@@ -80,6 +81,9 @@ overflow_pending = 0
 transport_error = 0
 pre_start_overflow = 0
 start_pending = 0
+prev_write_start_us = 0
+prev_write_end_us = 0
+write_timing_valid = 0
 started_us = 0
 
 
@@ -91,6 +95,7 @@ def fifo_isr(pin):
 def send_fifo_block():
     global block_sequence, sample_sequence, overflow_seen, overflow_pending
     global transport_error, pre_start_overflow, start_pending
+    global prev_write_start_us, prev_write_end_us, write_timing_valid
 
     entries = read_with_command(FIFO_ENTRIES_COMMAND)
     if entries < LOCATIONS_PER_BLOCK:
@@ -126,21 +131,31 @@ def send_fifo_block():
         flags |= FLAG_CONTROLLED_START
         if pre_start_overflow:
             flags |= FLAG_PRE_START_OVERFLOW
+    if write_timing_valid:
+        flags |= FLAG_WRITE_TIMING_VALID
 
     struct.pack_into(
-        "<HBBIIII", packet, 4,
+        "<HBBIIIIII", packet, 4,
         block_sequence,
         entries,
         flags,
         sample_sequence,
         start_us,
         fifo_end_us,
-        end_us
+        end_us,
+        prev_write_start_us,
+        prev_write_end_us
     )
     crc = binascii.crc32(crc_view) & 0xFFFFFFFF
     struct.pack_into("<I", packet, CRC_OFFSET, crc)
 
+    write_start_us = time.ticks_diff(time.ticks_us(), started_us) & 0xFFFFFFFF
     written = output.write(packet)
+    write_end_us = time.ticks_diff(time.ticks_us(), started_us) & 0xFFFFFFFF
+    prev_write_start_us = write_start_us
+    prev_write_end_us = write_end_us
+    write_timing_valid = 1
+
     if written is None or written == PACKET_SIZE:
         overflow_pending = 0
         start_pending = 0
@@ -164,6 +179,7 @@ def wait_for_start():
 def start_measurement():
     global fifo_event, block_sequence, sample_sequence, overflow_seen
     global overflow_pending, transport_error, pre_start_overflow, start_pending
+    global prev_write_start_us, prev_write_end_us, write_timing_valid
     global started_us
 
     write_register(REG_POWER_CTL, POWER_STANDBY)
@@ -176,6 +192,9 @@ def start_measurement():
     overflow_pending = 0
     transport_error = 0
     start_pending = 1
+    prev_write_start_us = 0
+    prev_write_end_us = 0
+    write_timing_valid = 0
 
     int1.irq(handler=fifo_isr, trigger=Pin.IRQ_RISING)
     started_us = time.ticks_us()

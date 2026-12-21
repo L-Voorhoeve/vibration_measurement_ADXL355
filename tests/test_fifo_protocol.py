@@ -21,7 +21,8 @@ def encode_location(value, x_marker=False, empty=False):
 
 def make_packet(
     block_sequence=0, first_sequence=0, start_us=4000, end_us=None,
-    flags=0, values=None, fifo_entries=48, fifo_end_us=None
+    flags=0, values=None, fifo_entries=48, fifo_end_us=None,
+    prev_write_start_us=0, prev_write_end_us=0
 ):
     if fifo_end_us is None:
         fifo_end_us = start_us + 900
@@ -36,8 +37,9 @@ def make_packet(
     packet = bytearray(protocol.PACKET_SIZE)
     packet[:4] = protocol.SYNC
     struct.pack_into(
-        "<HBBIIII", packet, 4, block_sequence, fifo_entries, flags,
-        first_sequence, start_us, fifo_end_us, end_us
+        "<HBBIIIIII", packet, 4, block_sequence, fifo_entries, flags,
+        first_sequence, start_us, fifo_end_us, end_us,
+        prev_write_start_us, prev_write_end_us
     )
     packet[protocol.PAYLOAD_OFFSET:protocol.CRC_OFFSET] = payload
     crc = binascii.crc32(packet[4:protocol.CRC_OFFSET]) & 0xFFFFFFFF
@@ -77,10 +79,10 @@ class FakeSerial:
 
 class ProtocolTests(unittest.TestCase):
     def test_packet_layout(self):
-        self.assertEqual(protocol.PACKET_SIZE, 172)
-        self.assertEqual(protocol.PAYLOAD_OFFSET, 24)
-        self.assertEqual(protocol.CRC_OFFSET, 168)
-        self.assertEqual(struct.calcsize("<HBBIIII"), 20)
+        self.assertEqual(protocol.PACKET_SIZE, 180)
+        self.assertEqual(protocol.PAYLOAD_OFFSET, 32)
+        self.assertEqual(protocol.CRC_OFFSET, 176)
+        self.assertEqual(struct.calcsize("<HBBIIIIII"), 28)
 
     def test_signed_20_bit_decoding_and_markers(self):
         values = [[0, 1, -1], [0x7FFFF, -0x80000, 123456]]
@@ -101,6 +103,66 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(parsed["fifo_end_us"], 2500)
         self.assertEqual(protocol.fifo_read_duration(parsed), 1500)
         self.assertEqual(protocol.status_read_duration(parsed), 200)
+
+    def test_write_timings_are_aligned_to_described_block(self):
+        first = protocol.parse_packet(make_packet(
+            block_sequence=10,
+            first_sequence=160,
+            start_us=1000,
+            fifo_end_us=2000,
+            end_us=2500,
+        ))
+        following = protocol.parse_packet(make_packet(
+            block_sequence=11,
+            first_sequence=176,
+            start_us=6500,
+            fifo_end_us=7400,
+            end_us=7500,
+            flags=protocol.FLAG_WRITE_TIMING_VALID,
+            prev_write_start_us=3500,
+            prev_write_end_us=5500,
+        ))
+        blocks = [first, following]
+        timing = protocol.write_timing_for_block(blocks, 0)
+        self.assertEqual(timing["write_start_us"], 3500)
+        self.assertEqual(timing["write_end_us"], 5500)
+        self.assertEqual(timing["pack_crc_us"], 1000)
+        self.assertEqual(timing["usb_write_us"], 2000)
+        self.assertEqual(timing["post_write_us"], 1000)
+        self.assertIsNone(protocol.write_timing_for_block(blocks, 1))
+
+        first["received_at"] = 0.0
+        following["received_at"] = 0.004
+        metrics, _, _ = protocol.calculate_metrics(
+            blocks, protocol.PacketBuffer(), 4000.0, MedianOnly
+        )
+        self.assertEqual(metrics["write_timing_blocks"], 1)
+        self.assertEqual(metrics["max_pack_crc_us"], 1000)
+        self.assertEqual(metrics["max_pack_crc_block_sequence"], 10)
+        self.assertEqual(metrics["max_usb_write_us"], 2000)
+        self.assertEqual(metrics["max_usb_write_block_sequence"], 10)
+        self.assertEqual(metrics["max_post_write_us"], 1000)
+        self.assertEqual(metrics["max_post_write_block_sequence"], 10)
+
+    def test_write_timing_rejects_invalid_or_nonconsecutive_blocks(self):
+        first = protocol.parse_packet(make_packet(
+            block_sequence=10, start_us=1000, fifo_end_us=2000, end_us=2500
+        ))
+        invalid = protocol.parse_packet(make_packet(
+            block_sequence=11,
+            start_us=6500,
+            prev_write_start_us=3500,
+            prev_write_end_us=5500,
+        ))
+        nonconsecutive = protocol.parse_packet(make_packet(
+            block_sequence=12,
+            start_us=6500,
+            flags=protocol.FLAG_WRITE_TIMING_VALID,
+            prev_write_start_us=3500,
+            prev_write_end_us=5500,
+        ))
+        self.assertIsNone(protocol.write_timing_for_block([first, invalid], 0))
+        self.assertIsNone(protocol.write_timing_for_block([first, nonconsecutive], 0))
 
     def test_invalid_fifo_entry_count_is_rejected(self):
         for entries in (47, 97):
