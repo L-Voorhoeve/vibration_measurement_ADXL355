@@ -37,6 +37,9 @@ FLAG_PRE_START_OVERFLOW = 0x40
 FLAG_WRITE_TIMING_VALID = 0x80
 START_COMMAND = "S"
 START_COMMAND_BYTES = b"S"
+GC_COLLECT_THRESHOLD = 16_384
+GC_MINIMUM_FREE = 4_096
+GC_COLLECT_COOLDOWN_MS = 100
 
 spi = SPI(0, baudrate=10_000_000, polarity=0, phase=0,
           sck=Pin(18), mosi=Pin(19), miso=Pin(16))
@@ -85,11 +88,30 @@ prev_write_start_us = 0
 prev_write_end_us = 0
 write_timing_valid = 0
 started_us = 0
+last_gc_collection_ms = 0
 
 
 def fifo_isr(pin):
     global fifo_event
     fifo_event = 1
+
+
+def manage_gc():
+    global last_gc_collection_ms
+
+    free_bytes = gc.mem_free()
+    if free_bytes >= GC_COLLECT_THRESHOLD:
+        return
+    now = time.ticks_ms()
+    if (
+        free_bytes >= GC_MINIMUM_FREE
+        and time.ticks_diff(now, last_gc_collection_ms) < GC_COLLECT_COOLDOWN_MS
+    ):
+        return
+    gc.collect()
+    last_gc_collection_ms = now
+    if gc.mem_free() < GC_MINIMUM_FREE:
+        raise RuntimeError("GC heap guard triggered")
 
 
 def send_fifo_block():
@@ -115,6 +137,7 @@ def send_fifo_block():
 
     status = read_with_command(STATUS_COMMAND)
     end_us = time.ticks_diff(time.ticks_us(), started_us) & 0xFFFFFFFF
+    manage_gc()
 
     if status & STATUS_FIFO_OVR:
         overflow_seen = 1
@@ -180,7 +203,7 @@ def start_measurement():
     global fifo_event, block_sequence, sample_sequence, overflow_seen
     global overflow_pending, transport_error, pre_start_overflow, start_pending
     global prev_write_start_us, prev_write_end_us, write_timing_valid
-    global started_us
+    global started_us, last_gc_collection_ms
 
     write_register(REG_POWER_CTL, POWER_STANDBY)
     status = read_with_command(STATUS_COMMAND)
@@ -197,6 +220,9 @@ def start_measurement():
     write_timing_valid = 0
 
     int1.irq(handler=fifo_isr, trigger=Pin.IRQ_RISING)
+    gc.collect()
+    gc.disable()
+    last_gc_collection_ms = time.ticks_ms()
     started_us = time.ticks_us()
     write_register(REG_POWER_CTL, POWER_MEASURE)
 
