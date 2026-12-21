@@ -8,7 +8,9 @@ from pathlib import Path
 
 SYNC = b"\xA5\x5A\xC3\x3C"
 SAMPLES_PER_BLOCK = 16
-PAYLOAD_OFFSET = 20
+LOCATIONS_PER_BLOCK = SAMPLES_PER_BLOCK * 3
+FIFO_CAPACITY = 96
+PAYLOAD_OFFSET = 24
 PAYLOAD_SIZE = SAMPLES_PER_BLOCK * 9
 CRC_OFFSET = PAYLOAD_OFFSET + PAYLOAD_SIZE
 PACKET_SIZE = CRC_OFFSET + 4
@@ -24,6 +26,14 @@ FLAG_PRE_START_OVERFLOW = 0x40
 START_COMMAND = b"S"
 
 
+def fifo_read_duration(block):
+    return (block["fifo_end_us"] - block["start_us"]) & 0xFFFFFFFF
+
+
+def status_read_duration(block):
+    return (block["end_us"] - block["fifo_end_us"]) & 0xFFFFFFFF
+
+
 def parse_packet(packet):
     if len(packet) != PACKET_SIZE:
         raise ValueError("incorrect packet length")
@@ -35,11 +45,13 @@ def parse_packet(packet):
         raise ValueError("CRC mismatch")
 
     block_sequence = struct.unpack_from("<H", packet, 4)[0]
-    count = packet[6]
+    fifo_entries = packet[6]
     flags = packet[7]
-    first_sequence, start_us, end_us = struct.unpack_from("<III", packet, 8)
-    if count != SAMPLES_PER_BLOCK:
-        raise ValueError("unexpected sample count")
+    first_sequence, start_us, fifo_end_us, end_us = struct.unpack_from(
+        "<IIII", packet, 8
+    )
+    if not LOCATIONS_PER_BLOCK <= fifo_entries <= FIFO_CAPACITY:
+        raise ValueError("invalid pre-burst FIFO entry count")
 
     raw = packet[PAYLOAD_OFFSET:CRC_OFFSET]
     values = []
@@ -64,8 +76,10 @@ def parse_packet(packet):
 
     return {
         "block_sequence": block_sequence,
+        "fifo_entries": fifo_entries,
         "first_sequence": first_sequence,
         "start_us": start_us,
+        "fifo_end_us": fifo_end_us,
         "end_us": end_us,
         "flags": flags,
         "raw": raw,
@@ -226,6 +240,10 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         if elapsed > 0:
             pc_observed_rate = (len(blocks) - 1) * SAMPLES_PER_BLOCK / elapsed
 
+    fifo_read_durations = [fifo_read_duration(block) for block in blocks]
+    status_read_durations = [status_read_duration(block) for block in blocks]
+    fifo_entry_counts = [block["fifo_entries"] for block in blocks]
+
     start_indices = [
         index for index, block in enumerate(blocks)
         if block["flags"] & FLAG_CONTROLLED_START
@@ -251,6 +269,18 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         "out_of_order_indicators": int(out_of_order_blocks),
         "long_block_intervals": int(long_block_intervals),
         "long_interval_block_period_estimate": int(long_interval_block_period_estimate),
+        "median_fifo_read_us": (
+            float(np.median(fifo_read_durations)) if fifo_read_durations else 0.0
+        ),
+        "max_fifo_read_us": max(fifo_read_durations, default=0),
+        "median_status_read_us": (
+            float(np.median(status_read_durations)) if status_read_durations else 0.0
+        ),
+        "max_status_read_us": max(status_read_durations, default=0),
+        "max_fifo_entries": max(fifo_entry_counts, default=0),
+        "mean_fifo_entries": (
+            sum(fifo_entry_counts) / len(fifo_entry_counts) if fifo_entry_counts else 0.0
+        ),
         "controlled_start_markers": len(start_indices),
         "controlled_start_marker_seen": bool(start_indices),
         "controlled_start_block_index": start_indices[0] if start_indices else None,
@@ -276,6 +306,18 @@ def calculate_metrics(blocks, stream, nominal_rate, np):
         ),
         "first_fifo_overflow_event_start_us": (
             first_overflow_block["start_us"]
+            if first_overflow_block is not None else None
+        ),
+        "first_fifo_overflow_event_fifo_entries": (
+            first_overflow_block["fifo_entries"]
+            if first_overflow_block is not None else None
+        ),
+        "first_fifo_overflow_event_fifo_read_us": (
+            fifo_read_duration(first_overflow_block)
+            if first_overflow_block is not None else None
+        ),
+        "first_fifo_overflow_event_status_read_us": (
+            status_read_duration(first_overflow_block)
             if first_overflow_block is not None else None
         ),
         "fifo_overflow_seen": any(
@@ -323,9 +365,17 @@ def make_arrays(blocks, valid_blocks, period_us, np):
         "xyz_g": xyz_g,
         "raw_payloads": raw_payloads,
         "block_sequence": np.asarray([block["block_sequence"] for block in blocks], dtype=np.uint16),
+        "block_fifo_entries": np.asarray([block["fifo_entries"] for block in blocks], dtype=np.uint8),
         "block_first_sequence": np.asarray([block["first_sequence"] for block in blocks], dtype=np.uint32),
         "block_start_us": np.asarray([block["start_us"] for block in blocks], dtype=np.uint32),
+        "block_fifo_end_us": np.asarray([block["fifo_end_us"] for block in blocks], dtype=np.uint32),
         "block_end_us": np.asarray([block["end_us"] for block in blocks], dtype=np.uint32),
+        "block_fifo_read_us": np.asarray(
+            [fifo_read_duration(block) for block in blocks], dtype=np.uint32
+        ),
+        "block_status_read_us": np.asarray(
+            [status_read_duration(block) for block in blocks], dtype=np.uint32
+        ),
         "block_flags": np.asarray([block["flags"] for block in blocks], dtype=np.uint8),
         "block_overflow_event": np.asarray(
             [bool(block["flags"] & FLAG_OVERFLOW_EVENT) for block in blocks], dtype=bool
@@ -450,6 +500,12 @@ def main():
         "block-period estimate (not proven loss): "
         f"{metrics['long_interval_block_period_estimate']}"
     )
+    print(
+        f"FIFO burst read us: median {metrics['median_fifo_read_us']:.1f}, "
+        f"max {metrics['max_fifo_read_us']}; STATUS read us: median "
+        f"{metrics['median_status_read_us']:.1f}, max {metrics['max_status_read_us']}; "
+        f"max pre-read entries {metrics['max_fifo_entries']}"
+    )
     if metrics["controlled_start_marker_seen"]:
         print(
             "Controlled-start block: index "
@@ -473,6 +529,13 @@ def main():
             f"{metrics['first_fifo_overflow_event_index']}, sequence "
             f"{metrics['first_fifo_overflow_event_block_sequence']}, "
             f"Pico timestamp {metrics['first_fifo_overflow_event_start_us']} us"
+        )
+    if metrics["first_fifo_overflow_event_index"] is not None:
+        print(
+            "First event read diagnostics: pre-read entries="
+            f"{metrics['first_fifo_overflow_event_fifo_entries']}; FIFO burst="
+            f"{metrics['first_fifo_overflow_event_fifo_read_us']} us; STATUS read="
+            f"{metrics['first_fifo_overflow_event_status_read_us']} us"
         )
     print(f"Sticky overflow seen in received data: {metrics['fifo_overflow_seen']}")
     print(

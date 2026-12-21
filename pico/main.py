@@ -10,7 +10,7 @@ RANGE_CODE = 1
 FIFO_WATERMARK = 48
 SAMPLES_PER_BLOCK = 16
 LOCATIONS_PER_BLOCK = SAMPLES_PER_BLOCK * 3
-PAYLOAD_OFFSET = 20
+PAYLOAD_OFFSET = 24
 PAYLOAD_SIZE = SAMPLES_PER_BLOCK * 9
 CRC_OFFSET = PAYLOAD_OFFSET + PAYLOAD_SIZE
 PACKET_SIZE = CRC_OFFSET + 4
@@ -106,6 +106,7 @@ def send_fifo_block():
     spi.write(FIFO_DATA_COMMAND)
     spi.readinto(payload_view)
     cs.value(1)
+    fifo_end_us = time.ticks_diff(time.ticks_us(), started_us) & 0xFFFFFFFF
 
     status = read_with_command(STATUS_COMMAND)
     end_us = time.ticks_diff(time.ticks_us(), started_us) & 0xFFFFFFFF
@@ -127,12 +128,13 @@ def send_fifo_block():
             flags |= FLAG_PRE_START_OVERFLOW
 
     struct.pack_into(
-        "<HBBIII", packet, 4,
+        "<HBBIIII", packet, 4,
         block_sequence,
-        SAMPLES_PER_BLOCK,
+        entries,
         flags,
         sample_sequence,
         start_us,
+        fifo_end_us,
         end_us
     )
     crc = binascii.crc32(crc_view) & 0xFFFFFFFF

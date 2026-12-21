@@ -19,7 +19,14 @@ def encode_location(value, x_marker=False, empty=False):
     return bytes(((word >> 16) & 0xFF, (word >> 8) & 0xFF, word & 0xFF))
 
 
-def make_packet(block_sequence=0, first_sequence=0, start_us=4000, end_us=4100, flags=0, values=None):
+def make_packet(
+    block_sequence=0, first_sequence=0, start_us=4000, end_us=None,
+    flags=0, values=None, fifo_entries=48, fifo_end_us=None
+):
+    if fifo_end_us is None:
+        fifo_end_us = start_us + 900
+    if end_us is None:
+        end_us = fifo_end_us + 100
     if values is None:
         values = [[sample, -sample, sample * 2] for sample in range(protocol.SAMPLES_PER_BLOCK)]
     payload = bytearray()
@@ -29,8 +36,8 @@ def make_packet(block_sequence=0, first_sequence=0, start_us=4000, end_us=4100, 
     packet = bytearray(protocol.PACKET_SIZE)
     packet[:4] = protocol.SYNC
     struct.pack_into(
-        "<HBBIII", packet, 4, block_sequence, protocol.SAMPLES_PER_BLOCK,
-        flags, first_sequence, start_us, end_us
+        "<HBBIIII", packet, 4, block_sequence, fifo_entries, flags,
+        first_sequence, start_us, fifo_end_us, end_us
     )
     packet[protocol.PAYLOAD_OFFSET:protocol.CRC_OFFSET] = payload
     crc = binascii.crc32(packet[4:protocol.CRC_OFFSET]) & 0xFFFFFFFF
@@ -69,6 +76,12 @@ class FakeSerial:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_packet_layout(self):
+        self.assertEqual(protocol.PACKET_SIZE, 172)
+        self.assertEqual(protocol.PAYLOAD_OFFSET, 24)
+        self.assertEqual(protocol.CRC_OFFSET, 168)
+        self.assertEqual(struct.calcsize("<HBBIIII"), 20)
+
     def test_signed_20_bit_decoding_and_markers(self):
         values = [[0, 1, -1], [0x7FFFF, -0x80000, 123456]]
         values.extend([[0, 0, 0]] * (protocol.SAMPLES_PER_BLOCK - len(values)))
@@ -76,6 +89,24 @@ class ProtocolTests(unittest.TestCase):
         parsed = protocol.parse_packet(packet)
         self.assertTrue(parsed["valid"])
         self.assertEqual(parsed["values"][:2], values[:2])
+
+    def test_fifo_entries_and_read_timestamps(self):
+        parsed = protocol.parse_packet(make_packet(
+            fifo_entries=73,
+            start_us=1000,
+            fifo_end_us=2500,
+            end_us=2700,
+        ))
+        self.assertEqual(parsed["fifo_entries"], 73)
+        self.assertEqual(parsed["fifo_end_us"], 2500)
+        self.assertEqual(protocol.fifo_read_duration(parsed), 1500)
+        self.assertEqual(protocol.status_read_duration(parsed), 200)
+
+    def test_invalid_fifo_entry_count_is_rejected(self):
+        for entries in (47, 97):
+            with self.subTest(entries=entries):
+                with self.assertRaises(ValueError):
+                    protocol.parse_packet(make_packet(fifo_entries=entries))
 
     def test_marker_error_is_rejected(self):
         packet = bytearray(make_packet())
@@ -122,7 +153,6 @@ class ProtocolTests(unittest.TestCase):
                 block_sequence=index,
                 first_sequence=index * protocol.SAMPLES_PER_BLOCK,
                 start_us=4000 + index * 4000,
-                end_us=4100 + index * 4000,
                 flags=protocol.FLAG_CONTROLLED_START if index == 0 else 0,
             ))
             block["received_at"] = index * 0.004
@@ -182,6 +212,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(metrics["first_fifo_overflow_event_index"], 2)
         self.assertEqual(metrics["first_fifo_overflow_event_block_sequence"], 2)
         self.assertEqual(metrics["first_fifo_overflow_event_start_us"], 12000)
+        self.assertEqual(metrics["first_fifo_overflow_event_fifo_entries"], 48)
+        self.assertEqual(metrics["first_fifo_overflow_event_fifo_read_us"], 900)
+        self.assertEqual(metrics["first_fifo_overflow_event_status_read_us"], 100)
+        self.assertEqual(metrics["max_fifo_read_us"], 900)
+        self.assertEqual(metrics["max_status_read_us"], 100)
+        self.assertEqual(metrics["max_fifo_entries"], 48)
         self.assertTrue(metrics["fifo_overflow_seen"])
 
     def test_receiver_sends_controlled_start(self):

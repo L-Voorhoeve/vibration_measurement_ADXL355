@@ -54,7 +54,9 @@ Immediately before measurement, the controlled-start routine captures and clears
 
 ### Packet and saved data
 
-Each packet is 168 bytes: a 4-byte sync word, a 16-byte header, 144 bytes of raw FIFO data (16 XYZ samples), and a 4-byte CRC32. The PC checks the CRC, the X-axis marker bits, and the empty-FIFO bits before accepting a block as valid XYZ data.
+Each packet is 172 bytes: a 4-byte sync word, a 20-byte header, 144 bytes of raw FIFO data (16 XYZ samples), and a 4-byte CRC32. The sample count remains fixed at 16; header byte 6 now contains the pre-burst `FIFO_ENTRIES` value, which the PC validates as 48–96 locations.
+
+The header timestamps are `start_us` immediately before the FIFO burst, `fifo_end_us` immediately after the burst and before the STATUS read, and `end_us` after the STATUS read but before packet packing and USB writing. Thus, `fifo_end_us - start_us` is the FIFO-burst duration and `end_us - fifo_end_us` is the STATUS-read duration. The PC checks the CRC, the X-axis marker bits, and the empty-FIFO bits before accepting a block as valid XYZ data.
 
 | Flag bit | Meaning |
 | --- | --- |
@@ -68,10 +70,11 @@ Each packet is 168 bytes: a 4-byte sync word, a 16-byte header, 144 bytes of raw
 
 The NPZ contains:
 
-- `raw_payloads`, `block_sequence`, `block_first_sequence`, `block_start_us`, `block_end_us`, `block_flags`, and validity masks for every CRC-valid block received.
-- `block_controlled_start`, `block_pre_start_overflow`, and `block_overflow_event` masks. `metrics_json` also records the controlled-start location and the first in-run overflow-event block index, sequence number, and Pico timestamp.
+- `raw_payloads`, `block_sequence`, `block_fifo_entries`, `block_first_sequence`, `block_start_us`, `block_fifo_end_us`, `block_end_us`, `block_flags`, and validity masks for every CRC-valid block received.
+- `block_fifo_read_us` and `block_status_read_us`, derived from the three header timestamps for every block.
+- `block_controlled_start`, `block_pre_start_overflow`, and `block_overflow_event` masks. `metrics_json` also records the controlled-start location, median/maximum read durations and FIFO occupancy, and the first in-run overflow-event block's index, sequence number, timestamps, entry count, and read durations.
 - `xyz_g` for valid blocks, converted from signed 20-bit values using the ±2 g scale factor.
-- `time_us` and `time_s` for compatibility with analysis scripts. **These per-sample times are reconstructed within each block and are approximate.** The block timestamps are measured on the Pico around the FIFO read; they are not individual sensor sample timestamps. CSV times have the same limitation.
+- `time_us` and `time_s` for compatibility with analysis scripts. **These per-sample times are reconstructed within each block and are approximate.** The header timestamps bracket the FIFO burst and STATUS read on the Pico; they are not individual sensor sample timestamps. CSV times have the same limitation.
 
 ### Interpret the run carefully
 
@@ -79,12 +82,13 @@ The NPZ contains:
 - **Pico sample-sequence gaps** count gaps in the Pico's block-read sequence. They do not include samples overwritten inside the sensor FIFO.
 - **Pre-start overflow** is reported separately with flag `0x40`. It describes status latched before the controlled start and is not counted as an in-run event.
 - **FIFO overflow-event blocks** carry flag `0x04` and report overflow detected during the run, including events first seen during short FIFO polls. The receiver prints the first event block's index, sequence number, and Pico timestamp. Multiple events between two transmitted blocks can share one event-block marker. Any in-run overflow means the run is not verified gapless.
+- **FIFO read diagnostics** separate the FIFO-burst duration from the STATUS-read duration and record pre-burst occupancy. A large FIFO-burst duration localizes a stall to the burst; a large STATUS-read duration localizes it to the following register read. High pre-burst entry counts indicate accumulated backlog. The receiver prints median/maximum values and the corresponding measurements for the first overflow-event block.
 - **A missing controlled-start marker** produces a warning and means the run did not use the intended controlled-start firmware path. Check that both updated files are installed.
 - **Marker-error or empty-FIFO-error blocks** indicate invalid FIFO alignment or reads. Power-cycle the Pico and sensor, check INT1 and SPI wiring, and repeat. If no valid blocks are received, the experiment has failed rather than produced usable vibration data.
 - **Long block intervals** are read-timing diagnostics, not proof of missing samples and not directly comparable with the earlier per-sample `timing gaps` metric. The block-period estimate is only an indication for further inspection.
 - **PC-observed rate** includes transport and PC scheduling. The estimated rate from clean block intervals is also diagnostic, not proof that no samples were lost.
 
-The ADXL355 FIFO holds 96 axis locations, or 32 XYZ samples (about 8 ms at 4 kHz). A blocking USB write can still overrun it. For later FFT work, use the NPZ rather than the reconstructed-time CSV and select only continuous, clean segments after validating their timing.
+The ADXL355 FIFO holds 96 axis locations, or 32 XYZ samples (about 8 ms at 4 kHz). A blocking USB write or a stalled FIFO/STATUS read can still overrun it. For later FFT work, use the NPZ rather than the reconstructed-time CSV and select only continuous, clean segments after validating their timing.
 
 ### Local checks
 
