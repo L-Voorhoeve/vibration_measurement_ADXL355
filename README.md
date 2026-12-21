@@ -2,7 +2,13 @@
 
 Firmware and PC tools for vibration measurements using an Analog Devices EVAL-ADXL355-PMDZ accelerometer and a Raspberry Pi Pico (RP2040).
 
-## Experimental FIFO/raw-block acquisition
+## Native C/DMA firmware
+
+`native/` contains a Pico SDK C firmware that uses DMA for the 145-byte command-plus-FIFO SPI transactions and an asynchronous TinyUSB CDC stream with a 64 KiB application ring buffer. It avoids MicroPython scheduling, heap queries, and garbage collection in the acquisition path. See [the native build and flashing guide](native/README.md) for toolchain setup, UF2 installation, and restoration of MicroPython.
+
+The native firmware uses the same wiring, controlled-start command, 180-byte packet layout, CRC, and `pc/adxl355_fifo_experiment.py` receiver. Read-side, sequence, controlled-start, and overflow diagnostics remain available. Because native USB writes are asynchronous, previous-write timing flag `0x80` is never set and the PC reports write-side timing as unavailable. Native flag `0x10` reports an application-ring overflow and dropped block. Flashing the native UF2 replaces the MicroPython firmware. The native build is compile-verified, but gapless 4 kHz acquisition still requires hardware validation.
+
+## MicroPython FIFO/raw-block acquisition
 
 `pico/main.py` is an experimental replacement for the earlier direct DRDY-polling firmware. It tests whether reading the ADXL355 FIFO in bursts and sending raw blocks over USB reduces the MicroPython and USB load at a nominal 4 kHz ODR. It has not been hardware-tested here and does **not** promise gapless 4 kHz acquisition. The 10-second run is a diagnostic experiment.
 
@@ -64,15 +70,15 @@ Each packet is 180 bytes: a 4-byte sync word, a 28-byte header, 144 bytes of raw
 
 The header timestamps are `start_us` immediately before the FIFO burst, `fifo_end_us` immediately after the burst and before the STATUS read, and `end_us` after the STATUS read but before packet packing and USB writing. Thus, `fifo_end_us - start_us` is the FIFO-burst duration and `end_us - fifo_end_us` is the STATUS-read duration.
 
-A packet cannot contain the timestamps of its own completed USB write. The header therefore carries `prev_write_start_us` and `prev_write_end_us` for the **previous transmitted block**, captured immediately before and after `output.write(packet)`. Flag `0x80` marks these fields as valid. The PC realigns them to the described block only when the flag is present and block sequences are consecutive; the final received block and associations across sequence gaps have no valid write timing. These diagnostics add two timer reads and eight bytes per block, so they can slightly affect the timing being measured. The PC checks the CRC, the X-axis marker bits, and the empty-FIFO bits before accepting a block as valid XYZ data.
+A packet cannot contain the timestamps of its own completed USB write. The MicroPython header therefore carries `prev_write_start_us` and `prev_write_end_us` for the **previous transmitted block**, captured immediately before and after `output.write(packet)`. Flag `0x80` marks these fields as valid. The PC realigns them to the described block only when the flag is present and block sequences are consecutive; the final received block and associations across sequence gaps have no valid write timing. These diagnostics add two timer reads and eight bytes per block, so they can slightly affect the timing being measured. Native firmware leaves both fields at zero and never sets flag `0x80`, because its asynchronous ring-buffer enqueue is not a completed USB transmission; the PC reports these write-side measurements as unavailable. The PC checks the CRC, the X-axis marker bits, and the empty-FIFO bits before accepting a block as valid XYZ data.
 
 | Flag bit | Meaning |
 | --- | --- |
 | `0x01` | Current DATA_RDY status. |
 | `0x02` | Current FIFO-watermark status. |
-| `0x04` | One or more overflow events detected since the previous completely written block. This is an event-block marker, not an exact event count. |
+| `0x04` | One or more overflow events detected since the previous block was completely written (MicroPython) or queued (native). This is an event-block marker, not an exact event count. |
 | `0x08` | Sticky overflow seen since the controlled start. |
-| `0x10` | Sticky short-write indication. |
+| `0x10` | Sticky transport-error indication: a short write in MicroPython, or an application-ring overflow/dropped block in native firmware. |
 | `0x20` | Controlled-start marker, normally on block 0. |
 | `0x40` | Overflow was already latched immediately before the controlled start; reported separately from in-run events and normally accompanied by `0x20`. |
 | `0x80` | The previous-write timestamp fields are valid for the preceding transmitted block. |
@@ -95,13 +101,13 @@ For a described block, `block_pack_crc_us = block_write_start_us - block_end_us`
 - **Pre-start overflow** is reported separately with flag `0x40`. It describes status latched before the controlled start and is not counted as an in-run event.
 - **FIFO overflow-event blocks** carry flag `0x04` and report overflow detected during the run, including events first seen during short FIFO polls. The receiver prints the first event block's index, sequence number, and Pico timestamp. Multiple events between two transmitted blocks can share one event-block marker. Any in-run overflow means the run is not verified gapless.
 - **FIFO read diagnostics** separate the FIFO-burst duration from the STATUS-read duration and record pre-burst occupancy. A large FIFO-burst duration localizes a stall to the burst; a large STATUS-read duration localizes it to the following register read. High pre-burst entry counts indicate accumulated backlog. The receiver prints median/maximum values and the corresponding measurements for the first overflow-event block.
-- **Write-side diagnostics** separate pack/CRC time, actual `output.write()` time, and the post-write interval. A large USB-write duration localizes a stall to the write call; a large pack/CRC duration localizes it to the preceding packet-preparation path; a large post-write interval with a short write points to subsequent scheduling or waiting. These measurements localize stalls but do not by themselves identify their root cause.
-- **A missing controlled-start marker** produces a warning and means the run did not use the intended controlled-start firmware path. Check that both updated files are installed.
+- **Write-side diagnostics** are available for the MicroPython firmware and separate pack/CRC time, actual `output.write()` time, and the post-write interval. A large USB-write duration localizes a stall to the write call; a large pack/CRC duration localizes it to the preceding packet-preparation path; a large post-write interval with a short write points to subsequent scheduling or waiting. Native asynchronous USB does not provide equivalent completed-write timestamps, so the PC marks these measurements unavailable rather than substituting ring-buffer enqueue time.
+- **A missing controlled-start marker** produces a warning and means the run did not use the intended controlled-start firmware path. Check that the matching firmware and receiver are installed.
 - **Marker-error or empty-FIFO-error blocks** indicate invalid FIFO alignment or reads. Power-cycle the Pico and sensor, check INT1 and SPI wiring, and repeat. If no valid blocks are received, the experiment has failed rather than produced usable vibration data.
 - **Long block intervals** are read-timing diagnostics, not proof of missing samples and not directly comparable with the earlier per-sample `timing gaps` metric. The block-period estimate is only an indication for further inspection.
 - **PC-observed rate** includes transport and PC scheduling. The estimated rate from clean block intervals is also diagnostic, not proof that no samples were lost.
 
-The ADXL355 FIFO holds 96 axis locations, or 32 XYZ samples (about 8 ms at 4 kHz). A blocking USB write or a stalled FIFO/STATUS read can still overrun it. For later FFT work, use the NPZ rather than the reconstructed-time CSV and select only continuous, clean segments after validating their timing.
+The ADXL355 FIFO holds 96 axis locations, or 32 XYZ samples (about 8 ms at 4 kHz). A blocking MicroPython USB write or a stalled FIFO/STATUS read can still overrun it. Native firmware decouples short USB stalls with its application ring, but a persistent host stall can fill that ring and any acquisition stall beyond the sensor FIFO capacity can still cause overflow. For later FFT work, use the NPZ rather than the reconstructed-time CSV and select only continuous, clean segments after validating their timing.
 
 ### Local checks
 

@@ -204,7 +204,7 @@ def receive_blocks(ser, seconds, timeout=5.0):
                 if started is None:
                     raise RuntimeError(
                         "Timed out waiting for FIFO packets after the start command; "
-                        "check that the updated Pico main.py is running, INT1 is "
+                        "check that the matching Pico firmware is running, INT1 is "
                         "connected, and the sensor is configured"
                     )
                 timed_out = True
@@ -614,19 +614,25 @@ def main():
         f"{metrics['median_status_read_us']:.1f}, max {metrics['max_status_read_us']}; "
         f"max pre-read entries {metrics['max_fifo_entries']}"
     )
-    print(
-        f"Pack/CRC us: median {metrics['median_pack_crc_us']:.1f}, "
-        f"max {metrics['max_pack_crc_us']}; USB write us: median "
-        f"{metrics['median_usb_write_us']:.1f}, max {metrics['max_usb_write_us']}; "
-        f"post-write us: median {metrics['median_post_write_us']:.1f}, "
-        f"max {metrics['max_post_write_us']}"
-    )
-    print(
-        f"Write timing blocks: {metrics['write_timing_blocks']}; "
-        f"max pack/CRC block {metrics['max_pack_crc_block_sequence']}; "
-        f"max USB write block {metrics['max_usb_write_block_sequence']}; "
-        f"max post-write block {metrics['max_post_write_block_sequence']}"
-    )
+    if metrics["write_timing_blocks"]:
+        print(
+            f"Pack/CRC us: median {metrics['median_pack_crc_us']:.1f}, "
+            f"max {metrics['max_pack_crc_us']}; USB write us: median "
+            f"{metrics['median_usb_write_us']:.1f}, max {metrics['max_usb_write_us']}; "
+            f"post-write us: median {metrics['median_post_write_us']:.1f}, "
+            f"max {metrics['max_post_write_us']}"
+        )
+        print(
+            f"Write timing blocks: {metrics['write_timing_blocks']}; "
+            f"max pack/CRC block {metrics['max_pack_crc_block_sequence']}; "
+            f"max USB write block {metrics['max_usb_write_block_sequence']}; "
+            f"max post-write block {metrics['max_post_write_block_sequence']}"
+        )
+    else:
+        print(
+            "Write-side timing: unavailable for these packets "
+            "(asynchronous/native USB or missing timing markers)"
+        )
     if metrics["controlled_start_marker_seen"]:
         print(
             "Controlled-start block: index "
@@ -664,7 +670,7 @@ def main():
         f"empty-FIFO-error blocks: {metrics['empty_fifo_error_blocks']}; "
         f"bad packets: {metrics['bad_packets']}; resync bytes: {metrics['resync_bytes']}"
     )
-    print(f"Short-write-flag blocks: {metrics['short_write_flag_blocks']}")
+    print(f"Transport-error-flag blocks: {metrics['short_write_flag_blocks']}")
     print("Within-block timestamps are approximate; use block timestamps for gap diagnosis")
 
     if not valid_blocks:
